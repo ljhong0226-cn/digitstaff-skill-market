@@ -1,0 +1,11 @@
+# 本包向当前 profile 的 Loader 插入一条插件行。
+# id 必须全局唯一；同一 id 重复 insert 会报 "already queued"。
+- insert:
+    - id: digitstaff-skill-market
+      name: '@digitstaff/dsh-skill-market'
+      config:
+        # 市场 API 基址（换测试环境只改这里）
+        apiBase: 'https://digitstaff.cn/api/v1'
+        # 目录缓存时长（毫秒）；过期后后台续期，用户点「刷新」强制重拉
+        cacheTtlMs: 600000
+        dataSource: 'api'

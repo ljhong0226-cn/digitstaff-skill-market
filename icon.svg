@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- 数字员工（digitstaff）品牌标：黑底白字四块交错，深浅主题下都清晰 -->
+  <rect x="0" y="0" width="32" height="32" rx="8" fill="#0b0b0f" />
+  <g fill="#ffffff" transform="translate(11.35 6.35)">
+    <rect x="5.0" y="0.6" width="4.3" height="4.3" rx="1.05" />
+    <rect x="0" y="5.4" width="4.3" height="4.3" rx="1.05" />
+    <rect x="5.0" y="10.2" width="4.3" height="4.3" rx="1.05" />
+    <rect x="0" y="15.0" width="4.3" height="4.3" rx="1.05" />
+  </g>
+</svg>
