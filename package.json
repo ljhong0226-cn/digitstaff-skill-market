@@ -3,7 +3,19 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "数字员工（digitstaff）技能市场 · DSH 插件骨架（P0：模拟数据，10 条）",
+  "description": "数字员工（digitstaff）技能市场 · DSH 插件：浏览并一键安装 digitstaff.cn 上的技能",
+  "homepage": "https://digitstaff.cn/skill-overview",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ljhong0226-cn/digitstaff-skill-market.git"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "digitstaff",
+    "skill",
+    "skill-market"
+  ],
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -17,7 +29,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "README.en.md"
   ],
   "dsh": {
     "bundle": {
