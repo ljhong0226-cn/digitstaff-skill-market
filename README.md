@@ -1,110 +1,269 @@
-# 数字员工技能市场 · DSH 插件（P1：真实数据 + 真实安装）
+<div align="center">
 
-在 DSH 侧边栏「插件」**正下方**加一个「技能市场」，点进去是一整页市场界面：
-搜索、分类筛选、692 条真实技能卡片、详情、**一键安装到本机**、卸载、指纹/验签状态。
+<img src="./icon.svg" width="76" height="76" alt="digitstaff skill market" />
 
-- 数据来自 `https://digitstaff.cn/api/v1`（Host 侧代理，绕过浏览器 CORS）
-- 安装 = 下载 zip → 校验 → 解压 → 规范化 `SKILL.md` → 写入 `$DSH_HOME/skills/<name>/`
-- DSH 的文件系统 skill provider 会自动发现（Chokidar 监视），**无需重启**；之后输入 `/技能名` 就能用
+# Skill Market for DSH
+
+**数字员工 · 技能市场** — browse, install and manage DSH skills from [digitstaff.cn](https://digitstaff.cn/skill-overview) without leaving the chat window.
+
+[English](./README.md) · [简体中文](./README.zh.md)
+
+<a href="https://digitstaff.cn"><img alt="Website" src="https://img.shields.io/badge/website-digitstaff.cn-0b0b0f?style=flat-square"></a>
+<a href="https://digitstaff.cn/skill-overview"><img alt="Skill Market" src="https://img.shields.io/badge/skill%20market-692%20skills-0b0b0f?style=flat-square"></a>
+<img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.x-26262d?style=flat-square">
+<img alt="Version" src="https://img.shields.io/badge/version-0.1.0-0b0b0f?style=flat-square">
+<img alt="Zero deps" src="https://img.shields.io/badge/dependencies-0-26262d?style=flat-square">
+
+</div>
 
 ---
 
-## 一、结构
+## What it does
 
-| 文件 | 作用 |
+A DSH plugin that puts the **digitstaff skill catalog** one click away inside the harness:
+
+- a **Skill Market** entry right below *Plugins* in the sidebar, opening a full-page catalog
+- live search, category filters, pagination over **692 published skills**
+- **one-click install** — the zip is downloaded, verified, unpacked and written to `$DSH_HOME/skills/<name>/`
+- the DSH filesystem skill provider picks it up immediately (Chokidar watch), so `/skill-name` works without restarting
+- uninstall, integrity fingerprint and signature status shown per skill
+
+Data comes from the public market API at `https://digitstaff.cn/api/v1`. The catalog is proxied through the **Host** half of the plugin, which is what makes it work at all: the API sends no CORS headers, so a browser-only implementation could never read it.
+
+## Features
+
+| | |
 |---|---|
-| `package.json` | manifest：`dsh.bundle.patch` + `dsh.client` + `./client`、`./locale/*.json`、`./icon` 导出 |
-| `cordis.patch.yml` | 插入插件行，`config` 里可改 `apiBase` / `cacheTtlMs` / `dataSource` |
-| `index.js` | **Host**：市场 API 代理、目录缓存、下载安装落盘、验签、4 个同源接口 |
-| `lib/zip.js` | 纯 Node 最小 zip 解析（store/deflate），带路径穿越/体积防护 |
-| `lib/skillmd.js` | `SKILL.md` 定位与规范化（name→kebab、description 兜底） |
-| `client.js` | **Client**：侧边栏入口 + 市场整页（纯 JS，零构建） |
-| `test/selftest.mjs` | 离线自测：路径防护、规范化、真包解压（无需 DSH） |
-| `test/e2e-install.mjs` | 端到端自测：真拉目录 → 真下载 → 真落盘到临时目录（不碰你的 `~/.dsh`） |
-| `locale/*.json`、`icon.svg` | 面板标题/描述、占位图标 |
+| **Live catalog** | 692 skills, 10-minute cache, snapshot persisted to disk |
+| **Instant search** | client-side filter over name / Chinese name / description / author / category |
+| **Pagination** | 24 · 48 · 96 per page, numbered pager with ellipsis window |
+| **Detail view** | version, permissions, downloads, author, scope, hierarchy, `SKILL.md` preview, deep link to the web page |
+| **Install / uninstall** | atomic write (staging dir → rename), auto kebab-case rename on collision |
+| **Normalization** | repairs the ~1/3 of upstream packages whose `SKILL.md` frontmatter is invalid, so they are not silently dropped by DSH |
+| **Diagnostics** | `/status` endpoint, on-page failure JSON, `rpc.log` trace |
+| **Light / dark** | black-and-white design with a theme toggle persisted in `localStorage` |
+| **Bilingual UI** | Chinese and English dictionaries |
+| **Zero dependencies** | no build step, no `node_modules`, just ESM + native `fetch` |
 
-## 二、Host 提供的接口（浏览器半边调它）
+## Requirements
 
-前缀 `/digitstaff-market/api`，全部要求请求头 `x-dsh-skill-market: 1`（挡掉跨站请求）。
+- **DSH 0.2.x** (built and tested against `0.2.1-rc.2`)
+- Network access to `https://digitstaff.cn`
+- Node.js 20+ *only* if you want to run the test scripts
 
-| 方法 | 路径 | 作用 |
-|---|---|---|
-| GET | `/list`（`?refresh=1` 强制） | 市场目录，10 分钟缓存，落盘 `cache.json` |
-| POST | `/install` `{id, version?}` | 下载 → 校验 → 解压 → 写 `$DSH_HOME/skills/<name>/` |
-| POST | `/uninstall` `{name}` | 删除已装目录并清注册表 |
-| GET | `/installed` | 已装列表（注册表 + 目录是否还在） |
-| GET | `/status` | 诊断：API 地址、缓存条数、最近错误、正在安装项 |
+## Installation
 
-数据落在 `$DSH_HOME/digitstaff-market/`：`cache.json`（目录快照）、`installed.json`（安装注册表）。
+### Option A — DSH plugin manager (recommended)
 
-## 三、安装插件
+Sidebar → **Plugins** → **Add plugin**, then paste one of:
 
 ```
-安装本地插件：D:\云超\dsh-plugins\digitstaff-skill-market
+https://github.com/ljhong0226-cn/digitstaff-skill-market
+https://github.com/ljhong0226-cn/digitstaff-skill-market#main
 ```
 
-或者 GUI：侧边栏 → 插件 → 安装 → `link:D:\云超\dsh-plugins\digitstaff-skill-market`
+Then **reload the page** (`Ctrl+R`). The client half is loaded as a module graph at page load; the Host half takes effect immediately through HMR.
 
-**装完刷新页面**（新插件的浏览器半边要刷新才加载模块图；Host 半边走 HMR 立即生效）。
+### Option B — declare it in the profile
 
-## 四、测试步骤
+Edit the profile manifest (`<DSH_HOME>/profiles/desktop/package.json`):
 
-1. 左侧「插件」下面出现「技能市场」→ 点进去。
-2. 顶部应显示 **`真实数据 · 共 692 条 · 更新于 hh:mm`**（若是灰色警告条写着"连不上市场接口"，见第六节排错）。
-3. 卡片应带**真实图标**（来自市场 `icon_url`）；网格一次渲染 48 张，底部「加载更多」。
-4. 搜索「财务」、点分类「开发与工程」→ 本地实时过滤。
-5. 点任意卡片 → 详情显示版本 / 权限 / 下载量 / 作者 / 层级 / 作用域 / 来源。
-6. 点「安装」→ 按钮变「安装中…」→ 完成后弹提示给出**本机路径**，卡片出现「已装」，右上计数 +1。
-7. 打开 `%DSH_HOME%\skills\`（默认 `C:\Users\<你>\.dsh\skills\`）→ 应看到新目录与 `SKILL.md`。
-8. **回到对话，输入 `/` → 菜单里应出现该技能；或直接输入 `/技能名`**。
-   （提示：DSH 的 `/` 菜单有缓存，装完不刷新可以**新开一个会话**。）
-9. 再点「已装」按钮 → 确认后卸载，目录消失、计数 -1。
-
-## 五、自测脚本（不装 DSH 也能跑）
+```json
+{
+  "dependencies": {
+    "@digitstaff/dsh-skill-market": "github:ljhong0226-cn/digitstaff-skill-market#main"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@digitstaff/dsh-skill-market"
+      ]
+    }
+  }
+}
+```
 
 ```powershell
-cd D:\云超\dsh-plugins\digitstaff-skill-market
-node test/selftest.mjs                        # 离线：路径防护 + 规范化 + 真包解压
-node test/selftest.mjs "D:\云超\_probe\sk"    # 指定额外 zip 目录
-node test/e2e-install.mjs                     # 端到端：真联网真落盘（临时目录，跑完自动删）
-node test/e2e-install.mjs <skillId>           # 指定技能
+cd "$env:USERPROFILE\.dsh\profiles\desktop"
+pnpm install
 ```
 
-`e2e-install.mjs` 会打印：目录条数、安装落点、指纹状态、验签结果、告警、卸载结果。
+Restart DSH. Equivalent one-liner:
 
-## 六、排错
+```powershell
+pnpm add "github:ljhong0226-cn/digitstaff-skill-market#main"
+```
 
-| 现象 | 原因 / 处理 |
-|---|---|
-| 顶部灰色警告条「连不上市场接口」 | 见下面 `Failed to fetch` 一行；客户端会退化到 10 条示例数据，不会白屏 |
-| `Failed to fetch`（连不上 Host 接口） | **不是你公司的域名问题**，是插件自己的本地接口（`http://127.0.0.1:<DSH端口>/digitstaff-market/api/*`）没被浏览器取到。原因是页面地址与 Host 地址跨域（`file://`/`localhost` vs `127.0.0.1`），旧版没回答 CORS 预检。**重启 DSH** 让 Host 半边加载新代码；新版错误信息会逐条列出每个候选地址的失败原因 |
-| 装上了但 `/` 菜单没有 | DSH 的 skill 菜单缓存，**新开会话**即可；模型侧下一步已经能看到 |
-| 安装报「技能包里没有 SKILL.md」 | 该技能包结构不合规，属于市场内容问题，需要上架侧校验 |
-| 安装报「zip 校验失败」 | 有 `download_sha256` 且与实际不符，可能是下载被截断/被替换 |
-| 详情里「完整性：外部托管，跳过校验」 | 正常：该 zip 托管在第三方（`fingerprint_status=not_applicable_external_hosted`），无指纹可比；签名仍走服务端 Ed25519 验证 |
+> Pin a release in production: `#v0.1.0` instead of `#main`. Git installs carry **no tarball integrity hash** (unlike npm), so a tag is what keeps a deployment reproducible.
 
-## 七、当前实现边界（按已确认的取舍）
+### Option C — local development (`link:`)
 
-- ✅ 列表 / 搜索 / 分类 / 详情：真实数据
-- ✅ 安装 / 卸载：真实落盘，装完即被 DSH 发现
-- ✅ 完整性：有 `download_sha256` 就比对；没有则跳过并在 UI 标注（**既定策略**）
-- ✅ 签名：走服务端 `GET /skills/identity/verify?gsn=`（不求本地 canoncial 规范）
-- ⛔ 详情里的 `SKILL.md` 正文：不单独接口拉取；**安装时从 zip 读出**并在详情里展示
-- ⛔ 远程吊销/自动禁用：接口未提供，暂不做
-- ⛔ 收藏 / 点赞 / 评论：需要登录态，本版不做
+Clone first, then point the profile at the working copy:
 
-## 八、改配置
+```powershell
+git clone https://github.com/ljhong0226-cn/digitstaff-skill-market
+cd "$env:USERPROFILE\.dsh\profiles\desktop"
+pnpm add "link:D:/path/to/digitstaff-skill-market"
+```
 
-`cordis.patch.yml` 里的 `config` 就是 `apply(ctx, config)` 的第二个参数：
+Add the package name to `dsh.profile.bundles` as in Option B, restart DSH. Edits to `client.js` need a page reload; edits to `index.js` reload through HMR.
+
+### After installing
+
+The catalog appears at **Sidebar → Skill Market**. Installing a skill writes to:
+
+```
+$DSH_HOME/skills/<kebab-case-name>/SKILL.md
+```
+
+`DSH_HOME` defaults to `%USERPROFILE%\.dsh`.
+
+## Usage
+
+1. Sidebar → **Skill Market**
+2. Search (`财务`, `translate`, `pricing`…), or pick a category
+3. Click a card for details, then **Install**
+4. Back in a chat, type `/` — or `/skill-name` directly
+
+> The `/` menu is cached by DSH. If a freshly installed skill does not show up, **open a new session**.
+
+## Configuration
+
+`cordis.patch.yml` in this package inserts one row; its `config` object is the second argument of `apply(ctx, config)`:
 
 ```yaml
 - insert:
     - id: digitstaff-skill-market
       name: '@digitstaff/dsh-skill-market'
       config:
-        apiBase: 'https://digitstaff.cn/api/v1'   # 换测试环境
-        cacheTtlMs: 600000                        # 目录缓存 10 分钟
+        apiBase: 'https://digitstaff.cn/api/v1'
+        cacheTtlMs: 600000
         dataSource: 'api'
 ```
 
-改完保存（HMR 会让 Host 半边重载），或重启 DSH。
+| Key | Default | Meaning |
+|---|---|---|
+| `apiBase` | `https://digitstaff.cn/api/v1` | Market API root; point at a staging host if needed |
+| `dataSource` | `api` | Reported by `/status`, no behavior branch |
+| `cacheTtlMs` | `600000` | Catalog cache lifetime; expired cache is refreshed in the background |
+| `requestTimeoutMs` | `20000` | Timeout for catalog / metadata requests |
+| `downloadTimeoutMs` | `60000` | Timeout for the skill zip download |
+| `maxZipBytes` | `52428800` | Hard cap on the downloaded zip (50 MB) |
+| `maxListPageSize` | `1000` | Page size used when pulling the catalog |
+
+## Architecture
+
+The plugin is split into a Host half and a client half because of two hard constraints: **the market API sends no CORS headers**, and **only the Host can write to disk**.
+
+```
+┌────────────────────────── Browser half (client.js) ─────────────────────────┐
+│  Sidebar entry → Skill Market page                                           │
+│  search · category chips · pagination · detail modal · install / uninstall    │
+└───────────▲───────────────────────────────────────────────▲─────────────────┘
+            │ ① DSH Connection RPC  /digitstaff              │ ② HTTP fallback
+            │    preferred — same origin, no preflight        │    /digitstaff-market/api/*
+┌───────────┴───────────────────────────────────────────────┴─────────────────┐
+│                        Host half (index.js, DSH process)                     │
+│  catalog cache (10 min) → $DSH_HOME/digitstaff-market/cache.json             │
+│  install: download → sha256 → unzip → normalize → atomic rename              │
+│  install registry → installed.json    signature → /skills/identity/verify     │
+└──────────────────────────────────┬──────────────────────────────────────────┘
+                                   │ HTTPS
+                         https://digitstaff.cn/api/v1
+```
+
+**Install pipeline**
+
+1. `POST /skills/{id}/download` → real download URL, `gsn`, `download_sha256`, `content_hash`
+2. download the zip (size capped before and after)
+3. integrity: compare SHA-256 **if** the market publishes one
+4. unzip with guards — 400 entries / 20 MB per file / 80 MB total / no `..`, no absolute paths
+5. locate `SKILL.md`, rebase to the bundle root, normalize `name` (kebab-case) and `description`
+6. write into `skills/.staging-xxxx`, then `rename` into place (no half-installed trees)
+7. record the install in `installed.json`; ask the server to verify the identity signature (`gsn`)
+
+**Every install is idempotent in effect**: a directory-name collision appends `-2`, `-3`… and the `name:` field inside `SKILL.md` is rewritten to match.
+
+## Files & data
+
+| Path | Contents |
+|---|---|
+| `$DSH_HOME/digitstaff-market/cache.json` | catalog snapshot |
+| `$DSH_HOME/digitstaff-market/installed.json` | install registry (skill id, version, sha256, signature state, path) |
+| `$DSH_HOME/digitstaff-market/rpc.log` | one line per RPC call, useful when the UI shows nothing |
+| `$DSH_HOME/skills/<name>/` | installed skill bundles |
+
+Repository layout:
+
+```
+index.js            Host half: API proxy, cache, install, verification, HTTP + RPC surface
+client.js           Browser half: sidebar entry and the market page (no build step)
+lib/zip.js          minimal zip reader (store + deflate) with path/size guards
+lib/skillmd.js      SKILL.md discovery and normalization
+cordis.patch.yml    loader row inserted into the profile
+locale/*.json       panel title / description for the plugin list
+test/*.mjs          offline self-test, CORS test, end-to-end install test
+icon.svg            plugin icon
+```
+
+## HTTP API
+
+Mounted at `/digitstaff-market/api`. Read endpoints need no extra header; **write endpoints require `x-dsh-skill-market: 1`** (a cross-site form cannot set a custom header, which is what that guard blocks). Origins are restricted to `null` and loopback addresses.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/list` (`?refresh=1`) | catalog snapshot, 10-minute TTL |
+| `GET` | `/installed` | install registry + whether each directory still exists |
+| `POST` | `/install` `{id, version?}` | download, verify, unpack, install |
+| `POST` | `/uninstall` `{name}` | remove the skill directory (idempotent) |
+| `GET` | `/status` | apiBase, cache size, last error, in-flight installs |
+
+The same handlers are also exposed over DSH's Connection RPC channel `/digitstaff`, which the client half prefers because it never leaves the page origin.
+
+## Verification and trust
+
+Be precise about what this plugin does and does not prove:
+
+- **Integrity** — the SHA-256 of the downloaded zip is compared with `download_sha256` *when the market publishes one*. At the time of writing the market hashes are `null` for externally hosted artifacts (`fingerprint_status=not_applicable_external_hosted`), so most installs are recorded as `skipped-external`. The UI says so instead of pretending otherwise.
+- **Signature** — verified server-side via `GET /skills/identity/verify?gsn=`. The signature material (`identity_signature`, `signer_pub_key`, Ed25519) is already returned by the download endpoint, so local verification is possible and is on the roadmap.
+- **What lands on disk** — the skill body becomes model instructions, and any scripts inside the zip are written unchanged. Review a skill before installing it from an untrusted source.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Grey banner “can't reach the market API”, 10 sample rows shown | The Host half is not answering. Check `GET /digitstaff-market/api/status`, then restart DSH |
+| `Failed to fetch` in the page | Page origin and Host origin differ; the build in this repo answers CORS preflight for `null` / loopback origins. Restart DSH so the new Host code is loaded |
+| Installed, but `/` menu does not list it | DSH caches the skill menu — open a new session |
+| “技能包里没有 SKILL.md” | The upstream package is malformed; that is a catalog-side problem |
+| “zip 校验失败” | `download_sha256` mismatched — truncated or substituted download |
+| Details show “外部托管，跳过校验” | Expected: no fingerprint exists for externally hosted zips |
+| `Failed to connect to 127.0.0.1 port 7897` (git) | A stale `http.proxy` config after your proxy changed ports: `git config --unset http.proxy` |
+
+## Development
+
+```powershell
+node test/selftest.mjs                 # offline: path guards, slugify, real zip unpack
+node test/selftest.mjs "D:\probe\sk"   # add a directory of zips
+node test/cors.mjs                     # preflight, ACAO echo, origin allowlist, write guard
+node test/e2e-install.mjs              # live download into a temp DSH_HOME (needs network)
+node test/e2e-install.mjs <skillId>    # target a specific skill
+```
+
+`e2e-install.mjs` prints the catalog size, install path, fingerprint state, signature result, warnings and the uninstall result, and never touches your real `~/.dsh`.
+
+## Links
+
+| | |
+|---|---|
+| Website | <https://digitstaff.cn> |
+| Skill market | <https://digitstaff.cn/skill-overview> |
+| Email | <zjd@digitstaff.ai> |
+| Phone | 400-680-5775 |
+| Address | Tianhe District, Guangzhou, China |
+
+## License
+
+Proprietary — © digitstaff. Published for evaluation and integration with DSH; not licensed for redistribution. The **数字员工** name, the logo and the black-and-white mark are trademarks of digitstaff. Contact <zjd@digitstaff.ai> for permission.
