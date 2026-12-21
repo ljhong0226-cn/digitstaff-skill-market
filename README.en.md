@@ -151,7 +151,12 @@ $DSH_HOME/skills/<kebab-case-name>/SKILL.md
 | `requestTimeoutMs` | `20000` | Timeout for catalog / metadata requests |
 | `downloadTimeoutMs` | `60000` | Timeout for the skill zip download |
 | `maxZipBytes` | `52428800` | Hard cap on the downloaded zip (50 MB) |
-| `maxListPageSize` | `1000` | Page size used when pulling the catalog |
+| `maxListPageSize` | `200` | Page size; the catalog is pulled page by page (`maxCatalogPages`, default 50) |
+| `exposeHttpRoute` | `false` | Register the loopback HTTP route `/digitstaff-market/api/*`; off by default, the page uses Connection RPC only |
+| `allowedDownloadHosts` | `digitstaff.cn`, `wry-manatee-359.convex.site`, `clawhub.ai` | Host allowlist for download URLs (subdomains included); re-checked on every redirect hop |
+| `maxDownloadRedirects` | `3` | Maximum redirect hops followed for a download URL |
+| `fingerprintPolicy` | `warn` | `require` = reject when the registered SHA-256 is missing or mismatched; `warn` = install but record `unverified` |
+| `signaturePolicy` | `require` | `require` = reject when `verified !== true`; `warn` = record only |
 
 ## Architecture
 
@@ -174,15 +179,18 @@ The plugin is split into a Host half and a client half because of two hard const
                          https://digitstaff.cn/api/v1
 ```
 
-**Install pipeline**
+**Install pipeline (two phase: confirm first, then write)**
 
 1. `POST /skills/{id}/download` → real download URL, `gsn`, `download_sha256`, `content_hash`
-2. download the zip (size capped before and after)
-3. integrity: compare SHA-256 **if** the market publishes one
-4. unzip with guards — 400 entries / 20 MB per file / 80 MB total / no `..`, no absolute paths
-5. locate `SKILL.md`, rebase to the bundle root, normalize `name` (kebab-case) and `description`
-6. write into `skills/.staging-xxxx`, then `rename` into place (no half-installed trees)
-7. record the install in `installed.json`; ask the server to verify the identity signature (`gsn`)
+2. download the zip (https + host allowlist only, redirects re-checked hop by hop; size capped before and after)
+3. integrity: a registered hash must match; a missing hash is governed by `fingerprintPolicy`
+4. **signature first**: `signaturePolicy=require` rejects any install where `verified !== true`, before anything is written
+5. phase one (`dryRun`) returns the source, version, SHA-256, signature state, target path and a one-time `confirmToken` (5 min TTL)
+6. after the user confirms in the dialog, phase two continues with `confirmToken` (single use)
+7. unzip with guards — 400 entries / 20 MB per file / 80 MB total / no `..`, no absolute paths
+8. locate `SKILL.md`, rebase to the bundle root, normalize `name` (kebab-case) and `description`
+9. write into `skills/.staging-xxxx`, then `rename` into place (no half-installed trees)
+10. record the install in `installed.json`
 
 **Every install is idempotent in effect**: a directory-name collision appends `-2`, `-3`… and the `name:` field inside `SKILL.md` is rewritten to match.
 
@@ -226,20 +234,21 @@ The same handlers are also exposed over DSH's Connection RPC channel `/digitstaf
 
 Be precise about what this plugin does and does not prove:
 
-- **Integrity** — the SHA-256 of the downloaded zip is compared with `download_sha256` *when the market publishes one*. At the time of writing the market hashes are `null` for externally hosted artifacts (`fingerprint_status=not_applicable_external_hosted`), so most installs are recorded as `skipped-external`. The UI says so instead of pretending otherwise.
-- **Signature** — verified server-side via `GET /skills/identity/verify?gsn=`. The signature material (`identity_signature`, `signer_pub_key`, Ed25519) is already returned by the download endpoint, so local verification is possible and is on the roadmap.
-- **What lands on disk** — the skill body becomes model instructions, and any scripts inside the zip are written unchanged. Review a skill before installing it from an untrusted source.
+- **Integrity** — the SHA-256 of the downloaded zip is compared with `download_sha256`; when the market publishes no hash `fingerprintPolicy` decides. It defaults to `warn` (install, but record `unverified` and add an install warning); switch it to `require` once the market backfills hashes so a missing hash rejects the install. The UI and the confirmation dialog say so instead of pretending otherwise.
+- **Signature** — checked server-side via `GET /skills/identity/verify?gsn=` and enforced **before** unzipping: `signaturePolicy=require` (default) rejects any install where `verified !== true`. The download response also carries `identity_signature` / `signer_pub_key` (Ed25519); local verification is a possible next step.
+- **What lands on disk** — the skill body becomes model instructions, and any scripts inside the zip are written unchanged. The confirmation dialog shows source, version, SHA-256, signature state and target path before anything is written.
 
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
 | Grey banner “can't reach the market API”, 10 sample rows shown | The Host half is not answering. Check `GET /digitstaff-market/api/status`, then restart DSH |
-| `Failed to fetch` in the page | Page origin and Host origin differ; the build in this repo answers CORS preflight for `null` / loopback origins. Restart DSH so the new Host code is loaded |
+| `Failed to fetch` in the page | Page origin and Host origin differ; the loopback HTTP route is off by default (the page uses Connection RPC). If you did enable `exposeHttpRoute`, the page origin must be loopback (`localhost` / `127.0.0.1`); `null` origins are rejected |
 | Installed, but `/` menu does not list it | DSH caches the skill menu — open a new session |
 | “技能包里没有 SKILL.md” | The upstream package is malformed; that is a catalog-side problem |
 | “zip 校验失败” | `download_sha256` mismatched — truncated or substituted download |
-| Details show “外部托管，跳过校验” | Expected: no fingerprint exists for externally hosted zips |
+| Details show “未校验 / 未提供指纹” | The market published no `download_sha256`: installs pass under `warn`, set `fingerprintPolicy: 'require'` to reject them |
+| Install fails with “身份验签未通过” | `signaturePolicy=require` (default) and `verified !== true`; fix or republish the skill, or set the policy to `warn` temporarily |
 | `Failed to connect to 127.0.0.1 port 7897` (git) | A stale `http.proxy` config after your proxy changed ports: `git config --unset http.proxy` |
 
 ## Development
@@ -247,7 +256,8 @@ Be precise about what this plugin does and does not prove:
 ```powershell
 node test/selftest.mjs                 # offline: path guards, slugify, real zip unpack
 node test/selftest.mjs "D:\probe\sk"   # add a directory of zips
-node test/cors.mjs                     # preflight, ACAO echo, origin allowlist, write guard
+node test/cors.mjs                     # loopback route off by default, preflight, origin allowlist, write guard
+node test/guard.mjs                    # policy gates: fingerprint / signature / download allowlist / one-time confirm token (offline, fetch stub)
 node test/e2e-install.mjs              # live download into a temp DSH_HOME (needs network)
 node test/e2e-install.mjs <skillId>    # target a specific skill
 ```
@@ -264,6 +274,6 @@ node test/e2e-install.mjs <skillId>    # target a specific skill
 | Phone | 400-680-5775 |
 | Address | Tianhe District, Guangzhou, China |
 
-## License
+## License and trademark
 
-Proprietary — © digitstaff. Published for evaluation and integration with DSH; not licensed for redistribution. The **数字员工** name, the logo and the black-and-white mark are trademarks of digitstaff. Contact <zjd@digitstaff.ai> for permission.
+The code is released under the **MIT** license (see [LICENSE](./LICENSE)) — © digitstaff. The **数字员工** name, the logo and the black-and-white mark are trademarks of digitstaff and are **not** covered by the MIT license; do not use them to imply endorsement or to run a competing market. Licensing and trademark questions: <zjd@digitstaff.ai>.

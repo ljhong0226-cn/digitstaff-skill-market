@@ -54,6 +54,15 @@ window.__ModuleLoader__.load({
       installed: '已安装',
       uninstall: '卸载',
       'uninstall.confirm': '确定卸载「{name}」？会删除 {path} 下的技能目录。',
+      'install.confirm.title': '确认安装「{name}」',
+      'install.confirm.source': '来源：{source}',
+      'install.confirm.version': '版本：{version}',
+      'install.confirm.sha256': 'SHA-256：{sha}',
+      'install.confirm.target': '安装到：{target}',
+      'install.confirm.fingerprint.verified': '完整性：已按市场登记的 SHA-256 校验通过',
+      'install.confirm.fingerprint.unverified': '完整性：市场未提供指纹，本次不做 SHA-256 校验',
+      'install.confirm.signature.ok': '身份验签：通过',
+      'install.confirm.signature.fail': '身份验签：未通过（{reason}）',
       'card.downloads': '{n} 次下载',
       'cat.all': '全部',
       empty: '没有匹配的技能，换个关键词或分类试试。',
@@ -119,6 +128,15 @@ window.__ModuleLoader__.load({
       installed: 'Installed',
       uninstall: 'Remove',
       'uninstall.confirm': 'Remove "{name}"? This deletes the skill folder under {path}.',
+      'install.confirm.title': 'Install "{name}"?',
+      'install.confirm.source': 'Source: {source}',
+      'install.confirm.version': 'Version: {version}',
+      'install.confirm.sha256': 'SHA-256: {sha}',
+      'install.confirm.target': 'Install to: {target}',
+      'install.confirm.fingerprint.verified': 'Integrity: matches the registered SHA-256',
+      'install.confirm.fingerprint.unverified': 'Integrity: no fingerprint from the market — no SHA-256 check this time',
+      'install.confirm.signature.ok': 'Identity signature: verified',
+      'install.confirm.signature.fail': 'Identity signature: not verified ({reason})',
       'card.downloads': '{n} downloads',
       'cat.all': 'All',
       empty: 'No matching skills. Try another keyword or category.',
@@ -878,7 +896,32 @@ window.__ModuleLoader__.load({
           }
           setBusyId(skill.id)
           try {
-            const result = await hostCall('install', { id: skill.id, version: skill.versionRaw })
+            // 第一段：只下载 + 校验，拿到「将要装什么」的回显与确认令牌，不落盘
+            const preview = await hostCall('install', {
+              id: skill.id,
+              version: skill.versionRaw,
+              dryRun: true,
+            })
+            const lines = [
+              t('install.confirm.title', { name: preview.name || skill.name || skill.cName }),
+              t('install.confirm.source', { source: preview.source }),
+              t('install.confirm.version', { version: preview.version }),
+              t('install.confirm.sha256', { sha: preview.sha256 }),
+              t('install.confirm.target', { target: preview.target }),
+              preview.fingerprint === 'verified'
+                ? t('install.confirm.fingerprint.verified')
+                : t('install.confirm.fingerprint.unverified'),
+              preview.verified === true
+                ? t('install.confirm.signature.ok')
+                : t('install.confirm.signature.fail', { reason: preview.verifyReason || '—' }),
+            ]
+            if (!window.confirm(lines.join('\n'))) return
+            // 第二段：凭令牌落盘（令牌一次性、5 分钟过期）
+            const result = await hostCall('install', {
+              id: skill.id,
+              version: skill.versionRaw,
+              confirmToken: preview.confirmToken,
+            })
             setPreviews((prev) => ({ ...prev, [skill.id]: result.skillMdHead }))
             await loadRegistry()
             showToast(t('toast.installed', { name: result.name, path: result.path }))

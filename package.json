@@ -1,10 +1,14 @@
 {
   "name": "@digitstaff/dsh-skill-market",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
+  "private": false,
+  "license": "MIT",
   "type": "module",
   "description": "数字员工（digitstaff）技能市场 · DSH 插件：浏览并一键安装 digitstaff.cn 上的技能",
   "homepage": "https://digitstaff.cn/skill-overview",
+  "engines": {
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ljhong0226-cn/digitstaff-skill-market.git"
@@ -29,8 +33,11 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "assets/icon-256.png",
+    "docs/*.md",
     "README.md",
-    "README.en.md"
+    "README.en.md",
+    "SECURITY.md"
   ],
   "dsh": {
     "bundle": {

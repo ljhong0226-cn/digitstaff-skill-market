@@ -29,7 +29,9 @@ const ctx = {
 }
 
 const { apply } = await import('../index.js')
-apply(ctx, { apiBase: 'https://digitstaff.cn/api/v1' })
+// 接口地址可用 DSTEST_API_BASE 覆盖（默认打线上市场）
+const apiBase = process.env.DSTEST_API_BASE ?? 'https://digitstaff.cn/api/v1'
+apply(ctx, { apiBase, exposeHttpRoute: true })
 
 const route = routes.find((r) => r.path === '/digitstaff-market/api')
 if (!route) {
@@ -92,7 +94,15 @@ console.log('[3] install（真实下载 + 落盘）')
 const targetId = process.argv[2] ?? items[0].id
 const target = items.find((item) => item.id === targetId) ?? items[0]
 console.log(`  目标：${target.name} / ${target.cName} / ${target.version}`)
-const install = await call('install', { id: target.id, version: target.versionRaw })
+const preview = await call('install', { id: target.id, version: target.versionRaw, dryRun: true })
+const pre = preview.json?.data
+check('两段式第一段（dryRun）成功', preview.json?.ok === true, preview.json?.error?.message ?? '')
+check('dryRun 回显来源/指纹/令牌', Boolean(pre?.source && /^[0-9a-f]{64}$/.test(pre?.sha256 ?? '') && pre?.confirmToken), JSON.stringify({ source: pre?.source, fp: pre?.fingerprint }))
+const install = await call('install', {
+  id: target.id,
+  version: target.versionRaw,
+  confirmToken: pre?.confirmToken,
+})
 check('安装成功', install.json?.ok === true, install.json?.error?.message ?? '')
 const installed = install.json?.data
 if (installed) {

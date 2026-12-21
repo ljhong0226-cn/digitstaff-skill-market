@@ -151,7 +151,12 @@ $DSH_HOME/skills/<kebab-case 名称>/SKILL.md
 | `requestTimeoutMs` | `20000` | 目录与元数据请求超时 |
 | `downloadTimeoutMs` | `60000` | 技能包下载超时 |
 | `maxZipBytes` | `52428800` | 下载体积硬上限（50 MB） |
-| `maxListPageSize` | `1000` | 拉取目录时的分页大小 |
+| `maxListPageSize` | `200` | 每页条数；目录按页拉全（`maxCatalogPages` 默认 50） |
+| `exposeHttpRoute` | `false` | 是否注册回环 HTTP 路由 `/digitstaff-market/api/*`；默认关，浏览器只走 Connection RPC |
+| `allowedDownloadHosts` | `digitstaff.cn`、`wry-manatee-359.convex.site`、`clawhub.ai` | 下载地址主机白名单（含子域），每一跳重定向都重新校验 |
+| `maxDownloadRedirects` | `3` | 下载链接最多跟随几次重定向 |
+| `fingerprintPolicy` | `warn` | `require` = 没有登记 SHA-256 或对不上就拒装；`warn` = 无指纹照装但记未校验 |
+| `signaturePolicy` | `require` | `require` = `verified !== true` 直接拒装；`warn` = 只记录状态 |
 
 ## 工作方式
 
@@ -174,15 +179,18 @@ $DSH_HOME/skills/<kebab-case 名称>/SKILL.md
                          https://digitstaff.cn/api/v1
 ```
 
-**安装流水线**
+**安装流水线（两段式：先确认，再落盘）**
 
 1. `POST /skills/{id}/download` → 真实下载地址、`gsn`、`download_sha256`、`content_hash`
-2. 下载 zip（下载前后各卡一次体积上限）
-3. 完整性：市场**发布了** SHA-256 才比对
-4. 解压并防护：最多 400 条目 / 单文件 20 MB / 总量 80 MB / 拒绝 `..` 与绝对路径
-5. 定位 `SKILL.md`、剥掉前缀目录、规范化 `name`（kebab-case）与 `description`
-6. 先写 `skills/.staging-xxxx`，再 `rename` 到正式目录（不留半成品）
-7. 记账进 `installed.json`，并向服务端核对身份签名（`gsn`）
+2. 下载 zip（只允许 https + 主机白名单，重定向逐跳校验；下载前后各卡一次体积上限）
+3. 完整性：有登记值就必须一致；没有登记值时按 `fingerprintPolicy` 决定拒装或记未校验
+4. **验签前置**：`verified !== true` 且策略为 `require` 时直接拒装，不写任何文件
+5. 第一段（`dryRun`）返回来源、版本、SHA-256、验签状态、目标路径与一次性 `confirmToken`（5 分钟有效）
+6. 用户在确认框里点确认后，凭 `confirmToken` 继续（令牌一次性、用完即废）
+7. 解压并防护：最多 400 条目 / 单文件 20 MB / 总量 80 MB / 拒绝 `..` 与绝对路径
+8. 定位 `SKILL.md`、剥掉前缀目录、规范化 `name`（kebab-case）与 `description`
+9. 先写 `skills/.staging-xxxx`，再 `rename` 到正式目录（不留半成品）
+10. 记账进 `installed.json`
 
 **重名不会覆盖别人的技能**：`pickFreeName` 会加 `-2`、`-3` 后缀，并同步改写 `SKILL.md` 里的 `name:`。
 
@@ -224,20 +232,21 @@ icon.svg            插件图标
 
 ## 完整性与签名：说清楚边界
 
-- **完整性**：下载到的 zip 的 SHA-256 会与市场返回的 `download_sha256` 比对，**前提是市场给了值**。目前外部托管产物的该字段为 `null`（`fingerprint_status=not_applicable_external_hosted`），所以多数安装会记为 `skipped-external`。界面如实标注，不假装校验过。
-- **签名**：走服务端 `GET /skills/identity/verify?gsn=`。而下载响应里其实已经带了 `identity_signature` / `signer_pub_key`（Ed25519），本地验签是完全可行的，已在计划中。
-- **落盘后果**：技能正文会成为模型指令，包内脚本会原样写盘。从不可信来源安装前，先看详情里的 `SKILL.md` 预览。
+- **完整性**：下载到的 zip 的 SHA-256 与市场返回的 `download_sha256` 比对；没有登记值时按 `fingerprintPolicy` 处理——默认 `warn`（照装但记为 `unverified` 并在安装告警里写明），服务端补齐指纹后改成 `require`（无指纹即拒装）。界面与确认框如实标注，不假装校验过。
+- **签名**：走服务端 `GET /skills/identity/verify?gsn=`，**先验签再解压**；`signaturePolicy=require`（默认）下 `verified !== true` 直接拒装。下载响应里也带了 `identity_signature` / `signer_pub_key`（Ed25519），本地验签是可选的下一步。
+- **落盘后果**：技能正文会成为模型指令，包内脚本会原样写盘。安装前的确认框会显示来源、版本、SHA-256、验签状态与目标路径，先看再点确认。
 
 ## 排错
 
 | 现象 | 原因 / 处理 |
 |---|---|
 | 顶部灰条「连不上市场接口」，只剩 10 条示例 | Host 半边没应答。先访问 `GET /digitstaff-market/api/status`，再重启 DSH |
-| 页面报 `Failed to fetch` | 页面来源与 Host 来源跨域；本仓库已为 `null` / 回环来源回答预检。重启 DSH 加载新 Host 代码 |
+| 页面报 `Failed to fetch` | 页面来源与 Host 来源跨域；默认已不注册回环 HTTP 路由（走 Connection RPC）。若确实打开了 `exposeHttpRoute`，还要保证页面来源是本机回环（`localhost` / `127.0.0.1`），`null` 来源会被拒 |
 | 装上了但 `/` 菜单没有 | DSH 的 skill 菜单有缓存，**新开会话** |
 | 「技能包里没有 SKILL.md」 | 上游包结构不合规，属于市场内容问题 |
 | 「zip 校验失败」 | `download_sha256` 不符，可能下载被截断或被替换 |
-| 详情显示「外部托管，跳过校验」 | 正常：外部托管产物没有可比对的指纹 |
+| 详情显示「未校验 / 未提供指纹」 | 市场未提供 `download_sha256`：指纹策略为 `warn` 时照装，要一刀切就改成 `require` |
+| 安装报「身份验签未通过」 | `signaturePolicy=require`（默认）且 `verified !== true`；要么修包/重新发布，要么临时改成 `warn` |
 | git 报 `Failed to connect to 127.0.0.1 port 7897` | 代理换端口后残留的 `http.proxy`：`git config --unset http.proxy` |
 
 ## 开发与测试
@@ -245,7 +254,8 @@ icon.svg            插件图标
 ```powershell
 node test/selftest.mjs                 # 离线：路径防护、slug 规范化、真包解压
 node test/selftest.mjs "D:\probe\sk"   # 追加一个 zip 目录
-node test/cors.mjs                     # 预检、ACAO 回显、来源白名单、写接口守护头
+node test/cors.mjs                     # 回环路由默认关闭、预检、来源白名单、写接口守护头
+node test/guard.mjs                    # 策略门禁：指纹/验签/下载白名单/两段式确认令牌（离线，fetch 桩）
 node test/e2e-install.mjs              # 真联网、真落盘的端到端（临时 DSH_HOME）
 node test/e2e-install.mjs <skillId>    # 指定技能
 ```
@@ -262,6 +272,6 @@ node test/e2e-install.mjs <skillId>    # 指定技能
 | 电话 | 400-680-5775 |
 | 地址 | 广州市天河区 |
 
-## 许可
+## 许可与商标
 
-专有软件 —— © digitstaff。源码公开用于评估与 DSH 集成，不授予再分发许可。**数字员工** 名称、Logo 与黑白标志为 digitstaff 的商标。授权事宜请联系 <zjd@digitstaff.ai>。
+代码以 **MIT** 许可发布（见 [LICENSE](./LICENSE)）—— © digitstaff。**「数字员工」名称、Logo 与黑白标志为 digitstaff 的商标**，不在 MIT 许可范围内；不得用它们暗示背书或经营同类市场。授权与商标事宜请联系 <zjd@digitstaff.ai>。

@@ -38,7 +38,22 @@ const DEFAULTS = {
   requestTimeoutMs: 20_000,
   downloadTimeoutMs: 60_000,
   maxZipBytes: 50 * 1024 * 1024,
-  maxListPageSize: 1000,
+  // 每页条数；目录靠分页拉全，不再用一次 1000 条把后端的 page_size 打满
+  maxListPageSize: 200,
+  // 目录分页上限（防御服务端异常导致无限翻页）：200 × 50 = 10000 条
+  maxCatalogPages: 50,
+  // 默认不注册回环 HTTP 路由：浏览器侧改走 DSH 的 Connection RPC（同一条链路、无跨域面）
+  exposeHttpRoute: false,
+  // 下载地址主机白名单（含子域）。服务端返回的 download_url 及其重定向目标只能落在这些主机上
+  // 备注：digitstaff.cn 的下载链接会 307 跳到 clawhub.ai（上游源），所以这里必须带上它
+  allowedDownloadHosts: ['digitstaff.cn', 'wry-manatee-359.convex.site', 'clawhub.ai'],
+  // 下载链接最多跟随几次重定向（每一跳都重新过主机白名单）
+  maxDownloadRedirects: 3,
+  // 指纹策略：require = 没有登记值或对不上就拒装；warn = 没有登记值照装但记未校验
+  // （当前服务端 download_sha256 覆盖率 0，先 warn；服务端补齐后改 require）
+  fingerprintPolicy: 'warn',
+  // 验签策略：require = verified 不为 true 就拒装；warn = 只记录状态
+  signaturePolicy: 'require',
 }
 
 function dshHomeDir() {
@@ -118,10 +133,14 @@ export function apply(ctx, config = {}) {
 
   async function fetchWithRetry(url, init = {}, attempt = 0) {
     const response = await fetch(url, {
+      // 一律不跟随重定向：接口与下载都必须打在已校验过的主机上
+      redirect: 'error',
       ...init,
       headers: {
         accept: 'application/json, */*',
         'user-agent': 'DigitStaff-DSH-SkillMarket/0.2',
+        // 客户端自报身份：服务端用它做分级限速（这个值会随开源公开，不是鉴权凭据）
+        'x-ds-client': 'dsh-skill-market/0.2.0',
         ...(init.headers ?? {}),
       },
       signal: init.signal ?? AbortSignal.timeout(settings.requestTimeoutMs),
@@ -137,6 +156,46 @@ export function apply(ctx, config = {}) {
       return fetchWithRetry(url, init, attempt + 1)
     }
     return response
+  }
+
+  /** 主机是否落在下载白名单内（精确匹配或子域匹配）。 */
+  function isAllowedDownloadHost(hostname) {
+    const dlHost = String(hostname).toLowerCase()
+    return (settings.allowedDownloadHosts ?? [])
+      .map((host) => String(host).toLowerCase())
+      .some((host) => host.length > 0 && (dlHost === host || dlHost.endsWith(`.${host}`)))
+  }
+
+  /**
+   * 下载技能包：只走 https、只打白名单主机，重定向手动跟随并对每一跳重新校验主机。
+   * 这样服务端即使被改成返回任意 URL（含内网地址），Host 也不会替它发起请求。
+   */
+  async function fetchDownload(url) {
+    let current
+    try {
+      current = new URL(url)
+    } catch {
+      throw new Error(`下载地址不是合法 URL：${String(url)}`)
+    }
+    const maxRedirects = Math.max(Number(settings.maxDownloadRedirects) || 0, 0)
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      if (current.protocol !== 'https:' || !isAllowedDownloadHost(current.hostname)) {
+        throw new Error(`下载地址不在白名单内：${current.hostname}`)
+      }
+      const response = await fetchWithRetry(current.href, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(settings.downloadTimeoutMs),
+      })
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location')
+        if (!location) throw new Error('下载地址返回了没有 Location 的重定向')
+        if (hop === maxRedirects) throw new Error('下载地址重定向次数过多')
+        current = new URL(location, current)
+        continue
+      }
+      return response
+    }
+    throw new Error('下载地址重定向次数过多')
   }
 
   async function getJson(url) {
@@ -160,14 +219,24 @@ export function apply(ctx, config = {}) {
   /* ───────────────────────── 目录快照 ───────────────────────── */
 
   /** 轻量追踪：每个 RPC 调用一行，写入 $DSH_HOME/digitstaff-market/rpc.log，便于排查链路。 */
+  const LOG_FILE_LIMIT = 256 * 1024
+
+  /** 落盘前脱敏：id / hash / token 形状一律抹掉，并截断长度。 */
+  function redact(text) {
+    return String(text)
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>')
+      .replace(/[0-9a-f]{32,}/gi, '<hex>')
+      .replace(/(token|key|secret|password)=?\s*[^\s&]+/gi, '$1=<redacted>')
+      .slice(0, 300)
+  }
+
   async function trace(line) {
     try {
+      const file = path.join(dataDir(), 'rpc.log')
+      const st = await fsp.stat(file).catch(() => null)
+      if (st && st.size > LOG_FILE_LIMIT) await fsp.rename(file, `${file}.1`).catch(() => {})
       await fsp.mkdir(dataDir(), { recursive: true })
-      await fsp.appendFile(
-        path.join(dataDir(), 'rpc.log'),
-        `${new Date().toISOString()} ${line}\n`,
-        'utf8',
-      )
+      await fsp.appendFile(file, `${new Date().toISOString()} ${redact(line)}\n`, 'utf8')
     } catch {
       /* 日志失败不影响业务 */
     }
@@ -207,11 +276,21 @@ export function apply(ctx, config = {}) {
     if (state.inflight) return state.inflight
     state.inflight = (async () => {
       try {
-        const url = `${settings.apiBase}/skills?page=1&page_size=${settings.maxListPageSize}`
-        const json = await getJson(url)
-        const list = Array.isArray(json?.data) ? json.data : []
-        if (list.length === 0) throw new Error('市场返回空列表')
-        state.items = list.map(toMarketItem)
+        // 分页拉全量：每页最多 maxListPageSize 条，连续翻页直到某页不满一页或到上限
+        const perPage = Math.min(Math.max(Number(settings.maxListPageSize) || 200, 1), 1000)
+        const maxPages = Math.max(Number(settings.maxCatalogPages) || 50, 1)
+        const collected = []
+        for (let page = 1; page <= maxPages; page += 1) {
+          const json = await getJson(
+            `${settings.apiBase}/skills?page=${page}&page_size=${perPage}`,
+          )
+          const list = Array.isArray(json?.data) ? json.data : []
+          collected.push(...list)
+          if (list.length < perPage) break
+          if (page < maxPages) await sleep(120)
+        }
+        if (collected.length === 0) throw new Error('市场返回空列表')
+        state.items = collected.map(toMarketItem)
         state.fetchedAt = Date.now()
         state.error = null
         await saveCacheToDisk()
@@ -327,10 +406,24 @@ export function apply(ctx, config = {}) {
     await fsp.writeFile(skillMdPath, normalizedContent, 'utf8')
   }
 
-  async function installSkill({ id, version }) {
-    if (!id) throw new Error('缺少技能 id')
-    const snapshot = await getSnapshot({})
-    const item = snapshot.items.find((entry) => entry.id.toLowerCase() === String(id).toLowerCase())
+  const pendingInstalls = new Map() // confirmToken -> 暂存的安装包（确认后一次性使用）
+  const CONFIRM_TTL_MS = 5 * 60 * 1000
+
+  async function installSkill({ id, version, dryRun = false, confirmToken }) {
+    if (!confirmToken && !id) throw new Error('缺少技能 id')
+
+    // 第二段：凭确认令牌继续（包体已在第一段暂存，不再重新下载、不再重新验签）
+    let prepared = null
+    if (confirmToken) {
+      prepared = pendingInstalls.get(String(confirmToken)) ?? null
+      pendingInstalls.delete(String(confirmToken)) // 一次性，用完即废
+      if (!prepared || prepared.expires < Date.now()) throw new Error('安装确认已失效，请重新确认')
+    }
+
+    const snapshot = prepared ? null : await getSnapshot({})
+    const item = prepared
+      ? prepared.item
+      : snapshot.items.find((entry) => entry.id.toLowerCase() === String(id).toLowerCase())
     if (!item) throw new Error('该技能不在本地缓存里，请先刷新列表再安装')
 
     const key = item.id
@@ -338,35 +431,108 @@ export function apply(ctx, config = {}) {
     state.installing.add(key)
 
     try {
-      // ① 记录下载并拿到真实链接 + 指纹 + 签名信息
-      const wanted = version || item.versionRaw
-      const query = wanted ? `?version=${encodeURIComponent(wanted)}` : ''
-      const downloadJson = await postJson(
-        `${settings.apiBase}/skills/${encodeURIComponent(item.id)}/download${query}`,
-        {},
-      )
-      if (downloadJson?.error_code === 'VERSION_NOT_FOUND') throw new Error('指定的版本不存在')
-      const info = downloadJson?.data
-      if (!info?.download_url) throw new Error('市场没有返回下载地址')
+      let wanted
+      let info
+      let buffer
+      let sha256
+      let fingerprint
+      let verified
+      let verifyReason
 
-      // ② 下载 zip（限制体积）
-      const response = await fetchWithRetry(info.download_url, {
-        signal: AbortSignal.timeout(settings.downloadTimeoutMs),
-      })
-      if (!response.ok) throw new Error(`下载失败 HTTP ${response.status}`)
-      const declared = Number(response.headers.get('content-length') ?? 0)
-      if (declared > settings.maxZipBytes) throw new Error('技能包超过体积上限')
-      const buffer = Buffer.from(await response.arrayBuffer())
-      if (buffer.length === 0) throw new Error('下载到的技能包为空')
-      if (buffer.length > settings.maxZipBytes) throw new Error('技能包超过体积上限')
+      if (prepared) {
+        ;({ wanted, info, buffer, sha256, fingerprint, verified, verifyReason } = prepared)
+      } else {
+        // ① 记录下载并拿到真实链接 + 指纹 + 签名信息
+        wanted = version || item.versionRaw
+        const query = wanted ? `?version=${encodeURIComponent(wanted)}` : ''
+        const downloadJson = await postJson(
+          `${settings.apiBase}/skills/${encodeURIComponent(item.id)}/download${query}`,
+          {},
+        )
+        if (downloadJson?.error_code === 'VERSION_NOT_FOUND') throw new Error('指定的版本不存在')
+        info = downloadJson?.data
+        if (!info?.download_url) throw new Error('市场没有返回下载地址')
 
-      // ③ 完整性：有 sha256 就比对；外部托管没有指纹则跳过（既定策略）
-      const sha256 = createHash('sha256').update(buffer).digest('hex')
-      let fingerprint = 'skipped-external'
-      if (typeof info.download_sha256 === 'string' && info.download_sha256.length === 64) {
-        fingerprint = 'verified'
-        if (sha256.toLowerCase() !== info.download_sha256.toLowerCase()) {
-          throw new Error('zip 校验失败：SHA-256 与市场登记值不一致')
+        // ② 下载 zip（限制体积）
+        // 地址校验在 fetchDownload 里：https + 主机白名单 + 逐跳校验重定向
+        const response = await fetchDownload(info.download_url)
+        if (!response.ok) throw new Error(`下载失败 HTTP ${response.status}`)
+        const declared = Number(response.headers.get('content-length') ?? 0)
+        if (declared > settings.maxZipBytes) throw new Error('技能包超过体积上限')
+        buffer = Buffer.from(await response.arrayBuffer())
+        if (buffer.length === 0) throw new Error('下载到的技能包为空')
+        if (buffer.length > settings.maxZipBytes) throw new Error('技能包超过体积上限')
+
+        // ③ 完整性：有登记值就必须一致；没有登记值时按策略决定拒装还是记录未校验
+        sha256 = createHash('sha256').update(buffer).digest('hex')
+        const declaredHash = /^[0-9a-fA-F]{64}$/.test(String(info.download_sha256 ?? ''))
+          ? String(info.download_sha256).toLowerCase()
+          : ''
+        fingerprint = 'unverified'
+        if (declaredHash) {
+          if (sha256 !== declaredHash) throw new Error('zip 校验失败：SHA-256 与市场登记值不一致')
+          fingerprint = 'verified'
+        } else if (settings.fingerprintPolicy === 'require') {
+          throw new Error('市场未提供该版本的 SHA-256 指纹，已拒绝安装')
+        }
+
+        // ③.5 身份验签：先验签、再解压落盘（策略 require 时未通过直接拒装）
+        verified = null
+        verifyReason = null
+        if (info.gsn) {
+          try {
+            const verifyJson = await getJson(
+              `${settings.apiBase}/skills/identity/verify?gsn=${encodeURIComponent(info.gsn)}`,
+            )
+            verified = verifyJson?.data?.verified ?? null
+            verifyReason = verifyJson?.data?.reason ?? null
+          } catch (error) {
+            verifyReason = `验签请求失败：${String(error?.message ?? error)}`
+          }
+        } else if (settings.signaturePolicy === 'require') {
+          verifyReason = '市场未提供 gsn'
+        }
+        if (settings.signaturePolicy === 'require' && verified !== true) {
+          throw new Error(`身份验签未通过（${verifyReason ?? 'verified 不为 true'}），已拒绝安装`)
+        }
+      }
+
+      // 第一段（dryRun）：只回显将要装什么、从哪来、校验状态如何，不落盘
+      if (dryRun) {
+        const token = randomBytes(16).toString('hex')
+        for (const [existing, pending] of pendingInstalls) {
+          if (pending.key === key) pendingInstalls.delete(existing)
+        }
+        pendingInstalls.set(token, {
+          key,
+          item,
+          info,
+          buffer,
+          sha256,
+          fingerprint,
+          verified,
+          verifyReason,
+          wanted,
+          expires: Date.now() + CONFIRM_TTL_MS,
+        })
+        return {
+          dryRun: true,
+          confirmToken: token,
+          name: item.name,
+          cName: item.cName,
+          slug: item.slug,
+          version: cleanVersion(info.version ?? wanted),
+          source: new URL(settings.apiBase).hostname,
+          target: path.join(skillsRootDir(), item.slug || item.name),
+          size: buffer.length,
+          sha256,
+          fingerprint,
+          verified,
+          verifyReason,
+          warnings:
+            fingerprint === 'verified'
+              ? []
+              : ['市场未提供该版本的 SHA-256 指纹，本次安装未经完整性校验'],
         }
       }
 
@@ -380,6 +546,9 @@ export function apply(ctx, config = {}) {
       if (!skillMdFile) throw new Error('技能包里没有 SKILL.md，无法安装')
       const bundleFiles = rebaseToBundleRoot(files, skillMdFile)
       const warnings = []
+      if (fingerprint !== 'verified') {
+        warnings.push('市场未提供该版本的 SHA-256 指纹，本次安装未经完整性校验')
+      }
       const normalized = normalizeSkillMd(skillMdFile.data.toString('utf8'), {
         fallbackName: item.slug || item.name,
         fallbackDescription: item.description,
@@ -409,22 +578,7 @@ export function apply(ctx, config = {}) {
       }
       await fsp.rename(staging, finalDir)
 
-      // ⑥ 服务端验签（身份签名；失败不阻断安装，只记录状态）
-      let verified = null
-      let verifyReason = null
-      if (info.gsn) {
-        try {
-          const verifyJson = await getJson(
-            `${settings.apiBase}/skills/identity/verify?gsn=${encodeURIComponent(info.gsn)}`,
-          )
-          verified = verifyJson?.data?.verified ?? null
-          verifyReason = verifyJson?.data?.reason ?? null
-        } catch (error) {
-          verifyReason = `验签请求失败：${String(error?.message ?? error)}`
-        }
-      }
-
-      // ⑦ 记账
+      // ⑥ 记账（验签已在 ③.5 完成并作为门禁）
       if (!registryLoaded) await loadRegistry()
       registry[finalName] = {
         skillId: item.id,
@@ -503,13 +657,14 @@ export function apply(ctx, config = {}) {
    * 桌面版的页面可能是 file://（Origin: null），也可能跑在 localhost，
    * 而 Host 监听在 127.0.0.1 —— 对浏览器来说就是跨域：不回答预检（OPTIONS）
    * 并回 CORS 头，fetch 会直接抛 "Failed to fetch"。
-   * 只放行 null 与本机回环来源，其余一律拒绝。
+   * 只放行本机回环来源（具体 origin）；`null` 来源（沙箱 iframe / file:// / data:）
+   * 一律拒绝——那是可被任意网页伪造的来源，不能用于写接口。
    */
   const LOOPBACK_ORIGIN = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/
 
   function corsHeadersFor(origin) {
     if (typeof origin !== 'string' || origin.length === 0) return {}
-    if (origin !== 'null' && !LOOPBACK_ORIGIN.test(origin)) return null
+    if (!LOOPBACK_ORIGIN.test(origin)) return null
     return {
       'access-control-allow-origin': origin,
       'access-control-allow-methods': 'GET,POST,OPTIONS',
@@ -543,6 +698,7 @@ export function apply(ctx, config = {}) {
    */
   function guard(req) {
     if (req.method === 'GET' || req.method === 'HEAD') return null
+    if (req.headers['sec-fetch-site'] === 'cross-site') return 'cross-site'
     if (req.headers[GUARD_HEADER] !== '1') return 'missing-guard'
     return null
   }
@@ -581,6 +737,7 @@ export function apply(ctx, config = {}) {
 
   let registered = false
   const registerRoute = () => {
+    if (!settings.exposeHttpRoute) return
     if (registered) return
     registered = true
     ctx.effect(() =>
@@ -672,7 +829,7 @@ export function apply(ctx, config = {}) {
               return { ok: true, value: data }
             } catch (error) {
               const message = String(error?.message ?? error)
-              await trace(`rpc ${endpoint} → failed: ${message}`)
+              await trace(`rpc ${endpoint} → failed`)
               connectionCtx.logger?.warn?.(`digitstaff-market: rpc ${endpoint} 失败：${message}`)
               return { ok: false, error: { code: 'failed', message, details: {} } }
             }
